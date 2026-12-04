@@ -1,0 +1,204 @@
+--- a/web.mjs
++++ b/web.mjs
+@@ -16,9 +16,19 @@
+ export const HOME_URL = "https://meoo.com/"
+ export const INIT_PATH = "/api/mc/entitlement/init"
+ 
+-/** 受控浏览器的 profile：登录态在这里，删掉等于退出登录。 */
+-export function profileDir() {
+-  return process.env.MEOO_WEB_PROFILE || join(homedir(), ".meoo", "web-profile")
++/**
++ * 受控浏览器的 profile：登录态在这里，删掉等于退出登录。
++ * 传入 accountId 时按账号分目录——meoo 的网页会话一次只能登一个账号，每个
++ * 账号要有自己的 profile 才能各自签到。不传时沿用旧的单一 profile（兼容）。
++ */
++export function profileDir(accountId) {
++  const base = process.env.MEOO_WEB_PROFILE
++  if (base) return base
++  if (accountId) {
++    const safe = String(accountId).replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120)
++    if (safe) return join(homedir(), ".meoo", "web-profiles", safe)
++  }
++  return join(homedir(), ".meoo", "web-profile")
+ }
+ 
+ export async function loadPlaywright() {
+@@ -32,14 +42,14 @@
+ 
+ const LAUNCH_ARGS = ["--no-first-run", "--no-default-browser-check", "--disable-blink-features=AutomationControlled"]
+ 
+-async function launch(headless) {
++async function launch(headless, accountId) {
+   const pw = await loadPlaywright()
+   if (!pw) {
+     const err = new Error("没有可用的 playwright-core")
+     err.code = "NO_PLAYWRIGHT"
+     throw err
+   }
+-  const dir = profileDir()
++  const dir = profileDir(accountId)
+   mkdirSync(dir, { recursive: true })
+   const base = { headless, viewport: headless ? { width: 1280, height: 820 } : null, args: LAUNCH_ARGS }
+   let lastErr = null
+@@ -109,10 +119,10 @@
+  * 打开 profile、访问首页、在页面上下文里打 initEntitlement（服务端按北京日幂等）。
+  * 请求从页面里发出，TLS 指纹、sec-fetch-* 都是真的，不用手工拼 cookie。
+  */
+-export async function webDaily({ headless = true } = {}) {
++export async function webDaily({ headless = true, accountId } = {}) {
+   let ctx = null
+   try {
+-    ctx = await launch(headless)
++    ctx = await launch(headless, accountId)
+     const page = ctx.pages()[0] ?? (await ctx.newPage())
+     await page.goto(HOME_URL, { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {})
+     const r = await callInit(page).catch((e) => ({ status: 0, json: null, error: e?.message }))
+@@ -132,13 +142,14 @@
+  * 注意 outcome 是 "claimed" / "done" / "failed" 这三档，captcha 语义这里用不上
+  * （真出验证码时浏览器会停在验证页，initEntitlement 会拿不到 200，按 failed 报）。
+  */
+-export async function checkinViaWeb() {
++export async function checkinViaWeb(accountId) {
+   // MEOO_WEB_DAILY=0：整体关掉签到（不重试、不报错）
+   if (process.env.MEOO_WEB_DAILY === "0") return { outcome: "inactive", message: "MEOO_WEB_DAILY=0：签到已在插件里关闭" }
+-  if (!existsSync(profileDir())) {
+-    return { outcome: "failed", message: "受控浏览器里还没有 meoo.com 登录态：重新登录一次这个账号（会打开受控浏览器），或在设置里授权" }
++  const dir = profileDir(accountId)
++  if (!existsSync(dir)) {
++    return { outcome: "failed", message: "这个账号的受控浏览器里还没有 meoo.com 登录态：重新登录一次这个账号（会打开受控浏览器），或在设置里授权" }
+   }
+-  const r = await webDaily({ headless: true })
++  const r = await webDaily({ headless: true, accountId })
+   if (!r.ok) {
+     if (r.code === "NO_PLAYWRIGHT") {
+       return { outcome: "failed", message: "插件缺少 playwright-core，无法驱动受控浏览器签到（npm i playwright-core 后重试）" }
+@@ -232,8 +243,8 @@
+  * 登录态还剩多久：取参与鉴权的 6 个 cookie 里最早到期的那个。
+  * 只读 expires_utc，不碰加密值，也不启动浏览器。
+  */
+-export async function cookieExpiry() {
+-  const dir = profileDir()
++export async function cookieExpiry(accountId) {
++  const dir = profileDir(accountId)
+   const at = new Date().toISOString()
+   if (!existsSync(dir)) return { ok: false, reason: "NO_PROFILE", profile: dir, at }
+   const file = cookiesDbFile(dir)
+@@ -274,11 +285,11 @@
+  * 兜底：宿主运行时没有 sqlite（既不是 Bun，也不是 Node 22.5+）时，
+  * 用受控浏览器读一遍 cookie 的到期时间。慢（要起 Chrome），调用方要节流。
+  */
+-export async function cookieExpiryViaBrowser() {
++export async function cookieExpiryViaBrowser(accountId) {
+   const at = new Date().toISOString()
+   let ctx = null
+   try {
+-    ctx = await launch(true)
++    ctx = await launch(true, accountId)
+     const list = await ctx.cookies("https://meoo.com/")
+     const now = Date.now()
+     const cookies = AUTH_COOKIES.map((name) => list.find((c) => c.name === name))
+@@ -299,7 +310,7 @@
+     return {
+       ok: true,
+       at,
+-      profile: profileDir(),
++      profile: profileDir(accountId),
+       driver: "playwright",
+       sessionExpiresAt: soonest?.expiresAt ?? null,
+       sessionMsLeft: soonest?.msLeft ?? null,
+@@ -307,7 +318,7 @@
+       cookies,
+     }
+   } catch (e) {
+-    return { ok: false, reason: e?.code ?? "BROWSER_FAILED", profile: profileDir(), at, error: e?.message ?? String(e) }
++    return { ok: false, reason: e?.code ?? "BROWSER_FAILED", profile: profileDir(accountId), at, error: e?.message ?? String(e) }
+   } finally {
+     try {
+       await ctx?.close()
+--- a/index.mjs
++++ b/index.mjs
+@@ -964,33 +964,49 @@
+ let expiryCacheAt = 0
+ let expiryInflight = null
+ 
+-async function expiryReport({ maxAgeMs = 5 * 60 * 1000, waitMs = 1500 } = {}) {
++async function expiryReport({ maxAgeMs = 5 * 60 * 1000, waitMs = 1500, accountId } = {}) {
+   if (process.env.MEOO_EXPIRY === "0") return null
+-  if (expiryCache && Date.now() - expiryCacheAt < maxAgeMs) return expiryCache
++  // 每个账号有自己的网页 profile，登录态到期报告要按账号读，不能共用旧的单 profile。
++  const cacheKey = accountId || "__default__"
++  if (expiryCache && expiryCache.key === cacheKey && Date.now() - expiryCacheAt < maxAgeMs) return expiryCache.report
+   if (!expiryInflight) {
+     expiryInflight = (async () => {
+-      let report = await cookieExpiry()
++      let report = await cookieExpiry(accountId)
+       if (!report.ok && report.reason === "NO_SQLITE") {
+         try {
+-          report = await cookieExpiryViaBrowser()
++          report = await cookieExpiryViaBrowser(accountId)
+         } catch {}
+       }
+-      expiryCache = report
++      const cached = { key: cacheKey, report }
++      expiryCache = cached
+       expiryCacheAt = Date.now()
+-      return report
++      return cached.report
+     })().finally(() => {
+       expiryInflight = null
+     })
+   }
+   const pending = expiryInflight.catch(() => null)
+-  return await Promise.race([pending, new Promise((resolve) => setTimeout(() => resolve(expiryCache), waitMs))])
++  return await Promise.race([pending, new Promise((resolve) => setTimeout(() => resolve(expiryCache?.report), waitMs))])
+ }
+ 
+ /** 把「登录态还剩多久」写进面板目录：面板没有网络，只能读插件自己的文件。 */
+ async function publishPanelState() {
+   if (process.env.MEOO_PANEL_STATE === "0") return
+   try {
+-    const report = await expiryReport({ maxAgeMs: 0, waitMs: 5000 })
++    // 面板是全局的，没有账号上下文；多账号时逐个按自己的 profile 读，
++    // 取第一个读到鉴权 cookie 的账号，避免误用已经空掉的单 profile。
++    let defaultAccount = null
++    try {
++      const auths = JSON.parse(readFileSync(join(homedir(), ".config", "magpie", "plugin-auth.json"), "utf8"))
++      for (const [key, a] of Object.entries(auths)) {
++        if (!key.toLowerCase().includes("meoo")) continue
++        const id = a?.username || a?.accountId
++        if (!id) continue
++        const probe = await cookieExpiry(id)
++        if (probe.ok && !(probe.missing || []).includes("oneday_sid")) { defaultAccount = id; break }
++      }
++    } catch {}
++    const report = await expiryReport({ maxAgeMs: 0, waitMs: 5000, accountId: defaultAccount })
+     if (!report) return
+     const view = report.ok
+       ? {
+@@ -1077,8 +1093,15 @@
+       // 每日签到：Meoo 的每日 2000 积分走网页端 /api/mc/entitlement/init，只认
+       // meoo.com 的网页会话 cookie（cli.compat 的 token 打进去是 401 NEED_LOGIN）。
+       // 用受控浏览器（登录时那个 profile）在页面里发请求；没登录过就返回 failed 并说明。
+-      async checkin() {
+-        const result = await checkinViaWeb()
++      async checkin(getAuth) {
++        // 每个 meoo 账号有自己的网页会话 profile：用账号名选中它，
++        // 这样多账号签到互不覆盖（没有账号信息时回退到旧的单一 profile）。
++        let auth = null
++        try {
++          auth = await getAuth()
++        } catch {}
++        const accountId = auth?.username || auth?.accountId || auth?.openid || null
++        const result = await checkinViaWeb(accountId)
+         publishPanelState() // 签到会刷 cookie，顺手把面板数据更新掉
+         return result
+       },
+@@ -1109,7 +1132,7 @@
+         if (frozen > 0) windows.push({ name: "冻结", display: `${fmt(frozen)} 积分`, aside: true })
+         // 概览卡片上的登录态：受控浏览器里 6 个鉴权 cookie 还剩多久。
+         // 读 Cookies 库取 expires_utc（不解密、通常不起浏览器），最多等 1.5 秒。
+-        const expiry = await expiryReport()
++        const expiry = await expiryReport({ accountId: a.username || auth?.username || auth?.accountId || null })
+         if (expiry?.ok) {
+           const expired = expiry.sessionMsLeft != null && expiry.sessionMsLeft <= 0
+           const head = expired ? "已过期" : `还剩 ${formatRemain(expiry.sessionMsLeft)}`
